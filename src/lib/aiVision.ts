@@ -14,6 +14,13 @@ export type ReceiptData = {
 
 export type VisionProvider = 'gemini';
 
+/** Models to try in order (AI Studio keys may not expose every ID). */
+const GEMINI_MODELS = [
+  'gemini-2.5-flash',
+  'gemini-flash-latest',
+  'gemini-2.0-flash',
+] as const;
+
 const SYSTEM_PROMPT = `You are a receipt parser. Analyze the receipt image and extract all items with their prices.
 
 CRITICAL: You must respond with ONLY valid JSON in this EXACT format (no other text before or after):
@@ -36,6 +43,11 @@ RULES:
 4. Set confidence to "high", "medium", or "low"
 5. Respond with ONLY the JSON object - no markdown code blocks, no explanations, no extra text`;
 
+function isModelNotFoundError(status: number, message: string): boolean {
+  if (status === 404) return true;
+  return /model.*not found|no longer available|is not found/i.test(message);
+}
+
 /**
  * Parse receipt using Google Gemini Vision
  */
@@ -50,58 +62,100 @@ async function parseWithGemini(
   const mimeType = match[1].toLowerCase();
   const base64Data = match[2];
 
-  const response = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`,
+  const contents = [
     {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        contents: [
-          {
-            parts: [
-              { text: SYSTEM_PROMPT },
-              {
-                inline_data: {
-                  mime_type: mimeType,
-                  data: base64Data,
-                },
-              },
-            ],
+      parts: [
+        { text: SYSTEM_PROMPT },
+        {
+          inline_data: {
+            mime_type: mimeType,
+            data: base64Data,
           },
-        ],
-        generationConfig: {
-          temperature: 0,
-          maxOutputTokens: 1000,
-          responseMimeType: 'application/json',
         },
-      }),
+      ],
     },
-  );
+  ];
 
-  if (!response.ok) {
-    const errorData = await response.json().catch(() => ({}));
-    const errorMsg = errorData.error?.message || `Gemini API error (${response.status})`;
-    console.error('Gemini API error:', errorData);
-    throw new Error(errorMsg);
+  function generationConfigFor(model: string) {
+    const config: Record<string, unknown> = {
+      temperature: 0,
+      // 2.5+ models use "thinking" tokens that count against maxOutputTokens.
+      maxOutputTokens: 4096,
+      responseMimeType: 'application/json',
+    };
+    if (/gemini-2\.5|gemini-3/.test(model)) {
+      config.thinkingConfig = { thinkingBudget: 0 };
+    }
+    return config;
   }
 
-  const data = await response.json();
-  console.log('Gemini API response:', data);
+  let lastError = 'Gemini API request failed';
+  let data: Record<string, unknown> | null = null;
+
+  for (const model of GEMINI_MODELS) {
+    const response = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          contents,
+          generationConfig: generationConfigFor(model),
+        }),
+      },
+    );
+
+    if (!response.ok) {
+      const errorData = await response.json().catch(() => ({})) as {
+        error?: { message?: string };
+      };
+      const errorMsg = errorData.error?.message || `Gemini API error (${response.status})`;
+      console.error(`Gemini API error (${model}):`, errorData);
+      lastError = errorMsg;
+
+      if (isModelNotFoundError(response.status, errorMsg)) {
+        continue;
+      }
+      throw new Error(errorMsg);
+    }
+
+    data = await response.json() as Record<string, unknown>;
+    console.log(`Gemini API response (${model}):`, data);
+    break;
+  }
+
+  if (!data) {
+    throw new Error(
+      `${lastError}. Get a current API key from aistudio.google.com — Gemini 1.5 models are no longer available for new keys.`,
+    );
+  }
   
   // Check for safety blocks or other issues
-  if (data.promptFeedback?.blockReason) {
-    throw new Error(`Content blocked by Gemini: ${data.promptFeedback.blockReason}`);
+  const promptFeedback = data.promptFeedback as { blockReason?: string } | undefined;
+  if (promptFeedback?.blockReason) {
+    throw new Error(`Content blocked by Gemini: ${promptFeedback.blockReason}`);
   }
   
-  if (!data.candidates || data.candidates.length === 0) {
+  const candidates = data.candidates as Array<{
+    finishReason?: string;
+    content?: { parts?: Array<{ text?: string }> };
+  }> | undefined;
+
+  if (!candidates || candidates.length === 0) {
     throw new Error('No response from Gemini - the image might be too large or unclear');
   }
   
-  const candidate = data.candidates[0];
+  const candidate = candidates[0];
   if (candidate.finishReason === 'SAFETY') {
     throw new Error('Content blocked by Gemini safety filters');
+  }
+
+  if (candidate.finishReason === 'MAX_TOKENS') {
+    throw new Error(
+      'Gemini ran out of output tokens. Try again or use a smaller/clearer receipt photo.',
+    );
   }
   
   let content = candidate.content?.parts?.[0]?.text || '{}';
@@ -156,7 +210,7 @@ async function parseWithGemini(
  */
 export async function parseReceiptWithAI(
   imageDataUrl: string,
-  provider: VisionProvider,
+  _provider: VisionProvider,
   apiKey: string,
 ): Promise<ReceiptData> {
   return parseWithGemini(imageDataUrl, apiKey);

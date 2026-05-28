@@ -150,7 +150,8 @@ export default function SettingsModal({
                     )}
                   </div>
                   <p className="text-xs text-slate-500">
-                    Get your API key at <a href="https://aistudio.google.com/app/apikey" target="_blank" rel="noopener noreferrer" className="text-brand-600 hover:underline">aistudio.google.com</a>
+                    Get your API key at <a href="https://aistudio.google.com/app/apikey" target="_blank" rel="noopener noreferrer" className="text-brand-600 hover:underline">aistudio.google.com</a>.
+                    Use a current key (Gemini 1.5 is retired for new accounts).
                   </p>
                 </div>
               </div>
